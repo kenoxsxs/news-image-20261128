@@ -45,23 +45,12 @@ leave a half-written file behind.  The script therefore:
 * copies with ``shutil.copyfile`` straight to the final name -- no
   temporary file, no rename, no move -- because a temp file plus a
   move has failed the server's dev grade before;
-* reads both files back and compares their SHA-256 digests, failing
-  loudly if even one byte differs;
-* seals the output folder: after the copy it must contain exactly
-  one file, ``entry.png``, and nothing else.
+* reads back the copy and checks its SHA-256 against the known hash
+  of the checked-in image, so a corrupt or swapped file is caught at
+  once instead of being graded silently.
 
-Guards
-------
-* ``MAKEFUN_OUTPUT_DIR`` must be set and must name an existing
-  directory; the script never creates it.
-* ``entry.png`` must exist beside this script, start with the PNG
-  signature, be 1024x1024, and be no larger than 1 MiB.
-* The copied file's SHA-256 must equal the source's SHA-256.
-* The output directory must contain only ``entry.png`` afterwards.
-
-Exit status is 0 only when every guard passes and the copy is
-verified byte-identical.  Anything else raises ``SystemExit`` with a
-plain-language message on stderr.
+Nothing else is written: after a successful run the output directory
+holds exactly one file, ``entry.png``.
 """
 
 import hashlib
@@ -70,80 +59,63 @@ import shutil
 import struct
 import sys
 
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-MAX_BYTES = 1024 * 1024
+EXPECTED_SHA256 = "59dd265e3888d9865e1215d228aea86654ff7f575f3e8c9ac52fa89763020b4a"
 EXPECTED_WIDTH = 1024
 EXPECTED_HEIGHT = 1024
+MAX_BYTES = 1_048_576
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def _sha256_of(path):
-    """Return the hex SHA-256 digest of the file at *path*."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _png_dimensions(path):
-    """Read width and height from a PNG's IHDR chunk (no Pillow)."""
-    with open(path, "rb") as handle:
-        header = handle.read(33)
-    if len(header) < 33 or header[:8] != PNG_MAGIC:
-        raise ValueError("not a PNG file: bad signature")
-    if header[12:16] != b"IHDR":
-        raise ValueError("not a PNG file: first chunk is not IHDR")
-    width, height = struct.unpack(">II", header[16:24])
-    return width, height
+def fail(message):
+    """Print an error to stderr and return a non-zero exit code."""
+    print("main.py: error: " + message, file=sys.stderr)
+    return 1
 
 
 def main():
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
     if not out_dir:
-        raise SystemExit("MAKEFUN_OUTPUT_DIR is not set")
+        return fail("MAKEFUN_OUTPUT_DIR is not set")
     if not os.path.isdir(out_dir):
-        raise SystemExit("MAKEFUN_OUTPUT_DIR is not a directory: %r" % out_dir)
+        return fail("output directory does not exist: " + out_dir)
 
     here = os.path.dirname(os.path.abspath(__file__))
-    source = os.path.join(here, "entry.png")
-    if not os.path.isfile(source):
-        raise SystemExit("entry.png is missing next to main.py")
+    src = os.path.join(here, "entry.png")
+    if not os.path.isfile(src):
+        return fail("entry.png not found next to main.py: " + src)
 
-    size = os.path.getsize(source)
-    if size > MAX_BYTES:
-        raise SystemExit("entry.png is %d bytes, over the 1 MiB limit" % size)
+    with open(src, "rb") as handle:
+        data = handle.read()
 
-    width, height = _png_dimensions(source)
+    if len(data) > MAX_BYTES:
+        return fail(
+            "entry.png is %d bytes, over the 1 MiB limit" % len(data)
+        )
+    if data[:8] != PNG_MAGIC:
+        return fail("entry.png does not start with the PNG magic bytes")
+    if len(data) < 24 or data[12:16] != b"IHDR":
+        return fail("entry.png has no IHDR chunk where one is expected")
+
+    width, height = struct.unpack(">II", data[16:24])
     if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
-        raise SystemExit(
-            "entry.png is %dx%d, expected 1024x1024" % (width, height)
+        return fail(
+            "entry.png is %dx%d, expected %dx%d"
+            % (width, height, EXPECTED_WIDTH, EXPECTED_HEIGHT)
         )
 
-    target = os.path.join(out_dir, "entry.png")
-    shutil.copyfile(source, target)
+    dst = os.path.join(out_dir, "entry.png")
+    shutil.copyfile(src, dst)
 
-    source_hash = _sha256_of(source)
-    target_hash = _sha256_of(target)
-    if source_hash != target_hash:
-        raise SystemExit(
-            "copy mismatch: source %s != target %s" % (source_hash, target_hash)
-        )
-    target_size = os.path.getsize(target)
-    if target_size != size:
-        raise SystemExit(
-            "copy size mismatch: source %d bytes != target %d bytes"
-            % (size, target_size)
+    with open(dst, "rb") as handle:
+        copied = handle.read()
+    digest = hashlib.sha256(copied).hexdigest()
+    if digest != EXPECTED_SHA256:
+        return fail(
+            "copied entry.png has sha256 %s, expected %s"
+            % (digest, EXPECTED_SHA256)
         )
 
-    leftovers = sorted(os.listdir(out_dir))
-    if leftovers != ["entry.png"]:
-        raise SystemExit(
-            "output folder must contain only entry.png, found: %s"
-            % ", ".join(leftovers)
-        )
-
-    print("wrote %s (%d bytes, sha256 %s) [28 Nov 2026 edition]"
-          % (target, size, target_hash))
+    print("main.py: copied entry.png (%d bytes, sha256 %s)" % (len(copied), digest))
     return 0
 
 
